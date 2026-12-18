@@ -1,11 +1,15 @@
 import AVFoundation
 import CoreAudio
 
-/// 麦克风采集：AVAudioEngine 输入 → 转成 16kHz 单声道 Float32 → 交给识别器
+/// 麦克风采集：AVAudioEngine 输入 → 转成识别器要求的 16kHz 单声道格式 → 交给识别器
 final class AudioCapture {
     private let engine = AVAudioEngine()
     private var converter: AVAudioConverter?
     private(set) var targetFormat: AVAudioFormat
+    private var channelLogged = false
+    private var selectedChannel = 0
+    private var peakRMS: Float = 0
+    private var channelEnergy: [Double] = []
 
     /// 每个 buffer 回调（已转换为 targetFormat）
     var onBuffer: ((AVAudioPCMBuffer) -> Void)?
@@ -29,6 +33,10 @@ final class AudioCapture {
 
     func start() throws {
         recordedSeconds = 0
+        channelLogged = false
+        selectedChannel = 0
+        peakRMS = 0
+        channelEnergy = []
         let input = engine.inputNode
         let natural = input.outputFormat(forBus: 0)
         guard natural.sampleRate > 0 else {
@@ -46,6 +54,29 @@ final class AudioCapture {
 
         input.installTap(onBus: 0, bufferSize: tapBuffer, format: natural) { [weak self] buffer, _ in
             guard let self, let converter = self.converter else { return }
+            // 内置麦克风数组会以多声道（离散布局，无 channelMap 默认下混成静音）上报；
+            // 按累计能量选一路通道送识别，避免默认下混静音与多路相加的相位抵消。
+            if buffer.format.channelCount > 1, let data = buffer.floatChannelData {
+                let n = Int(buffer.frameLength)
+                let chCount = Int(buffer.format.channelCount)
+                if self.channelEnergy.isEmpty { self.channelEnergy = Array(repeating: 0, count: chCount) }
+                for ch in 0..<chCount {
+                    let p = data[ch]
+                    var e: Double = 0
+                    for i in 0..<n { e += Double(p[i] * p[i]) }
+                    if self.channelEnergy.count > ch { self.channelEnergy[ch] += e }
+                }
+                // 按整段累计能量选通道，不在每块之间来回跳（会带来接缝毛刺）
+                let best = self.channelEnergy.indices.max(by: { self.channelEnergy[$0] < self.channelEnergy[$1] }) ?? 0
+                if converter.channelMap.first?.intValue != best {
+                    converter.channelMap = [NSNumber(value: best)]
+                }
+                self.selectedChannel = best
+                if !self.channelLogged {
+                    self.channelLogged = true
+                    Log.write("audio: 多声道输入（\(chCount)ch）→ 选取第 \(best) 通道送识别")
+                }
+            }
             let capacity = AVAudioFrameCount(Double(buffer.frameLength) * ratio) + 64
             guard let out = AVAudioPCMBuffer(pcmFormat: self.targetFormat, frameCapacity: capacity) else { return }
             var err: NSError?
@@ -60,7 +91,9 @@ final class AudioCapture {
             guard status != .error, out.frameLength > 0 else { return }
 
             self.recordedSeconds += Double(out.frameLength) / self.targetFormat.sampleRate
-            self.onLevel?(Self.rms(out))
+            let rms = Self.rawRMS(out)
+            self.peakRMS = max(self.peakRMS, rms)
+            self.onLevel?(Self.level(from: rms))
             self.onBuffer?(out)
         }
 
@@ -72,18 +105,37 @@ final class AudioCapture {
     func stop() {
         engine.inputNode.removeTap(onBus: 0)
         engine.stop()
-        Log.write("audio: 停止采集，录制 \(String(format: "%.2f", recordedSeconds))s")
+        let energies = channelEnergy.enumerated()
+            .map { "\($0.offset):\(String(format: "%.3f", $0.element))" }
+            .joined(separator: " ")
+        let peakDB = 20 * log10(max(Double(peakRMS), 1e-7))
+        Log.write("audio: 停止采集，录制 \(String(format: "%.2f", recordedSeconds))s，峰值 \(String(format: "%.1f", peakDB))dBFS"
+            + (channelEnergy.isEmpty ? "" : "，选通道 \(selectedChannel)")
+            + (energies.isEmpty ? "" : "，声道能量 [\(energies)]"))
     }
 
-    private static func rms(_ buffer: AVAudioPCMBuffer) -> Float {
-        guard let ch = buffer.floatChannelData?[0] else { return 0 }
+    private static func rawRMS(_ buffer: AVAudioPCMBuffer) -> Float {
         let n = Int(buffer.frameLength)
         guard n > 0 else { return 0 }
-        var sum: Float = 0
-        for i in 0..<n { sum += ch[i] * ch[i] }
-        let rms = (sum / Float(n)).squareRoot()
-        // 映射到 0...1（-50dB 起点，近似人耳感知）
-        let db = 20 * log10(max(rms, 1e-7))
-        return min(1, max(0, (db + 50) / 50))
+        let stride = buffer.format.isInterleaved ? Int(buffer.format.channelCount) : 1
+        var sum: Double = 0
+        switch buffer.format.commonFormat {
+        case .pcmFormatFloat32:
+            guard let ch = buffer.floatChannelData?[0] else { return 0 }
+            for i in 0..<n { let v = Double(ch[i * stride]); sum += v * v }
+        case .pcmFormatInt16:
+            // 识别器的目标格式是 Int16 交错；floatChannelData 在这里是 nil
+            guard let ch = buffer.int16ChannelData?[0] else { return 0 }
+            for i in 0..<n { let v = Double(ch[i * stride]) / 32768.0; sum += v * v }
+        default:
+            return 0
+        }
+        return Float((sum / Double(n)).squareRoot())
+    }
+
+    /// 映射到 0...1（-50dB 起点，近似人耳感知）
+    private static func level(from rms: Float) -> Float {
+        let db = 20 * log10(max(Double(rms), 1e-7))
+        return Float(min(1, max(0, (db + 50) / 50)))
     }
 }
