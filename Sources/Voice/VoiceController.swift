@@ -40,7 +40,7 @@ final class VoiceController {
         Task { @MainActor in
             do {
                 let locale = cfg.locales.first ?? "zh-CN"
-                sharedFormat = try await SpeechSession.audioFormat(for: locale)
+                sharedFormat = try await SpeechSession.audioFormat(for: locale, contextual: cfg.contextualStrings)
                 if let f = sharedFormat { Log.write("voice: 预热格式 \(f.sampleRate)Hz 就绪") }
                 await prepareSession(locale: locale)
             } catch {
@@ -51,9 +51,9 @@ final class VoiceController {
 
     private func prepareSession(locale: String) async {
         do {
-            let transcriber = try await SpeechSession.makeTranscriber(localeID: locale, contextual: [])
+            let transcriber = try await SpeechSession.makeTranscriber(localeID: locale, contextual: cfg.contextualStrings)
             guard let format = sharedFormat else { return }
-            let s = SpeechSession(transcriber: transcriber, format: format)
+            let s = SpeechSession(transcriber: transcriber, format: format, contextual: cfg.contextualStrings)
             try await s.start()
             readySession = s
             readyAt = Date()
@@ -70,8 +70,8 @@ final class VoiceController {
             return s
         }
         readySession?.cancel(); readySession = nil
-        let transcriber = try await SpeechSession.makeTranscriber(localeID: locale, contextual: [])
-        let s = SpeechSession(transcriber: transcriber, format: format)
+        let transcriber = try await SpeechSession.makeTranscriber(localeID: locale, contextual: cfg.contextualStrings)
+        let s = SpeechSession(transcriber: transcriber, format: format, contextual: cfg.contextualStrings)
         try await s.start()
         return s
     }
@@ -215,16 +215,36 @@ final class VoiceController {
                 return
             }
 
-            // ① 先上屏原始文本：感知延迟 = ASR 延迟
             let cleaned = Polisher.quickClean(raw, replacements: self.cfg.replacements)
-            let (method, handle) = Injector.insert(cleaned, restoreClipboard: self.cfg.restoreClipboard)
-            let insertMs = Int(Date().timeIntervalSince(stopAt) * 1000)
-            let preview = cleaned.count > 40 ? String(cleaned.prefix(40)) + "…" : cleaned
-            Log.write("voice: 上屏完成 ASR \(asrMs)ms / 首屏 \(insertMs)ms / 方式=\(method.rawValue) / \(cleaned.count) 字 / 内容=\(preview)")
+            let key = self.cfg.polish ? Credentials.tokenHubKey(cfg: self.cfg) : nil
+            var insertText = cleaned
+            var prePolished = false
 
-            self.hud.set(state: method == .failed ? "上屏失败（检查辅助功能权限）" : "已上屏")
-            self.hud.set(text: cleaned)
-            self.onFinalText?(cleaned)
+            // ① 先等一小段模型润色：赶得上就直接上屏改好的文本（用户不会看到未改原文被发出去）
+            if self.cfg.polish, let key, !key.isEmpty, self.cfg.polishBeforeInsert {
+                self.hud.set(state: "润色中…")
+                var quickCfg = self.cfg
+                quickCfg.polishTimeout = max(0.3, min(self.cfg.polishTimeout, self.cfg.polishWaitBeforeInsert))
+                let (text, ok) = await Polisher.polish(raw, cfg: quickCfg, key: key, source: "dictation")
+                if ok {
+                    insertText = text
+                    prePolished = true
+                    Log.write("voice: 润色前置生效，直接用润色稿上屏")
+                } else {
+                    Log.write("voice: 润色前置未在 \(Int(quickCfg.polishTimeout * 1000))ms 内返回，先上屏原文")
+                }
+            } else if self.cfg.polish, key == nil {
+                Log.write("voice: 未找到 tokenhub 凭据，只做规则清洗")
+            }
+
+            let (method, handle) = Injector.insert(insertText, restoreClipboard: self.cfg.restoreClipboard)
+            let insertMs = Int(Date().timeIntervalSince(stopAt) * 1000)
+            let preview = insertText.count > 40 ? String(insertText.prefix(40)) + "…" : insertText
+            Log.write("voice: 上屏完成 ASR \(asrMs)ms / 首屏 \(insertMs)ms / 方式=\(method.rawValue) / \(insertText.count) 字 / 内容=\(preview) / 润色=\(prePolished ? "前置" : "无")")
+
+            self.hud.set(state: method == .failed ? "上屏失败（检查辅助功能权限）" : (prePolished ? "已上屏（已润色）" : "已上屏"))
+            self.hud.set(text: insertText)
+            self.onFinalText?(insertText)
 
             if method == .failed {
                 self.hud.hide()
@@ -232,13 +252,13 @@ final class VoiceController {
                 return
             }
 
-            // ② 后台润色：回来后原地替换刚插入的文本
-            if self.cfg.polish, let handle, let key = Credentials.tokenHubKey(cfg: self.cfg) {
+            // ② 前置润色没赶上：后台再试一次，回来后原地替换刚插入的文本
+            if !prePolished, self.cfg.polish, let handle, let key, !key.isEmpty {
                 self.hud.set(state: "润色中…")
-                let (polished, ok) = await Polisher.polish(raw, cfg: self.cfg, key: key)
+                let (polished, ok) = await Polisher.polish(raw, cfg: self.cfg, key: key, source: "dictation")
                 if !ok {
                     self.hud.set(state: "润色超时/失败，保留原文")
-                } else if polished == cleaned {
+                } else if polished == insertText {
                     self.hud.set(state: "已是通顺文本，无需润色")
                 } else {
                     let refined = Injector.refine(handle, to: polished)
@@ -249,8 +269,6 @@ final class VoiceController {
                     }
                     Log.write("voice: 精修 \(refined ? "生效" : "跳过") 总耗时 \(Int(Date().timeIntervalSince(stopAt) * 1000))ms")
                 }
-            } else if self.cfg.polish {
-                Log.write("voice: 未找到 tokenhub 凭据，只做规则清洗")
             }
 
             if self.cfg.hud {

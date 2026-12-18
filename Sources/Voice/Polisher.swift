@@ -77,15 +77,16 @@ enum Polisher {
     // MARK: - 模型润色
 
     private static let systemPrompt = """
-    你是语音听写的润色器。用户输入是语音识别的原始文本，可能含口误、重复、同音错字、缺标点或错标点。
+    你是语音听写的纠错器。用户输入是语音识别的原始文本，可能含口误、重复、同音错字、缺标点或错标点。
     规则：
     1. 只输出润色后的最终文本本身。不要解释、不要引号、不要 markdown、不要前缀。
     2. 严格保留原意与信息量，不增删事实，不做扩写或总结。
-    3. 去掉口头语（嗯、呃、那个、就是说）与无意义重复。
-    4. 修正标点与断句；保持原语言（中文 / 英文 / 中英混说时各自保持）。
-    5. 数字、专有名词、代码与技术术语优先保留原样。
-    6. 若原文已经通顺，原样返回。
-    7. 原文结尾没有标点时不要自行补句号；只有原文是完整的长句子才允许保留句号。
+    3. 必须结合上下文修正明显的同音错别字（例如「语翼」应为「语义」、「耽」应为「但」、「找找一找」应为「找一找」），只要它让句子不通顺或意思明显不对；拿不准的不要改。
+    4. 去掉口头语（嗯、呃、那个、就是说）与无意义重复。
+    5. 修正标点与断句；保持原语言（中文 / 英文 / 中英混说时各自保持）。
+    6. 数字、专有名词、代码与技术术语优先保留原样；不要改写句子的意思。
+    7. 若原文已经通顺、没有明显错字，原样返回。
+    8. 原文结尾没有标点时不要自行补句号；只有原文是完整的长句子才允许保留句号。
     """
 
     /// 模型对短句擅自补句号时，把句号去回去（原文本来没有）
@@ -100,8 +101,9 @@ enum Polisher {
     }
 
     /// 返回：润色结果；失败或超时则返回规则清洗后的原文
-    static func polish(_ raw: String, cfg: Config, key: String?) async -> (text: String, polished: Bool) {
-        let cleaned = quickClean(raw, replacements: cfg.replacements)
+    static func polish(_ raw: String, cfg: Config, key: String?,
+                       keepEndPeriod: Bool = false, source: String = "dictation") async -> (text: String, polished: Bool) {
+        let cleaned = quickClean(raw, replacements: cfg.replacements, keepEndPeriod: keepEndPeriod)
         guard cfg.polish, cleaned.count > 1, let key, !key.isEmpty else { return (cleaned, false) }
 
         let urlStr = cfg.polishBaseURL.hasSuffix("/") ? "\(cfg.polishBaseURL)chat/completions" : "\(cfg.polishBaseURL)/chat/completions"
@@ -113,16 +115,20 @@ enum Polisher {
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
 
-        let body: [String: Any] = [
+        // 思考型模型会把 max_tokens 全花在 reasoning_content 上、正文为空：
+        // 默认关掉思考（reasoning_effort=none），并留够正文额度
+        var body: [String: Any] = [
             "model": cfg.polishModel,
             "temperature": 0.1,
-            "max_tokens": 1200,
+            "max_tokens": max(512, min(4096, cleaned.count * 2 + 256)),
             "stream": false,
             "messages": [
                 ["role": "system", "content": systemPrompt],
                 ["role": "user", "content": cleaned]
             ]
         ]
+        let effort = cfg.polishReasoningEffort.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !effort.isEmpty { body["reasoning_effort"] = effort }
         guard let data = try? JSONSerialization.data(withJSONObject: body) else { return (cleaned, false) }
         req.httpBody = data
 
@@ -133,6 +139,7 @@ enum Polisher {
             guard let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
                 let code = (resp as? HTTPURLResponse)?.statusCode ?? -1
                 Log.write("polish: HTTP \(code)，降级为规则清洗")
+                record(source: source, cleaned: cleaned, candidate: "", accepted: false, reason: "HTTP \(code)", ms: ms)
                 return (cleaned, false)
             }
             guard let obj = try? JSONSerialization.jsonObject(with: respData) as? [String: Any],
@@ -140,21 +147,113 @@ enum Polisher {
                   let msg = choices.first?["message"] as? [String: Any],
                   let content = msg["content"] as? String else {
                 Log.write("polish: 响应结构异常，降级")
+                record(source: source, cleaned: cleaned, candidate: "", accepted: false, reason: "响应结构异常", ms: ms)
+                return (cleaned, false)
+            }
+            let finish = choices.first?["finish_reason"] as? String ?? "-"
+            let reasoning = (msg["reasoning_content"] as? String)?.count ?? 0
+            if content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                Log.write("polish: 响应无正文（finish=\(finish)，思考 \(reasoning) 字），保留原文")
+                record(source: source, cleaned: cleaned, candidate: "", accepted: false, reason: "空正文 finish=\(finish)", ms: ms)
                 return (cleaned, false)
             }
             var out = content.trimmingCharacters(in: .whitespacesAndNewlines)
             // 兜底：模型偶尔自带引号/前缀
-            if out.hasPrefix("\"") && out.hasSuffix("\"") && out.count > 2 {
+            if out.count > 2, let first = out.first, let last = out.last,
+               (first == "\"" && last == "\"") || (first == "“" && last == "”") || (first == "「" && last == "」") {
                 out = String(out.dropFirst().dropLast())
             }
             if out.isEmpty { return (cleaned, false) }
             out = stripUnwantedPeriod(original: cleaned, polished: out)
-            out = stripTrailingPeriod(out)   // 模型补的句号同样去掉
+            if !keepEndPeriod { out = stripTrailingPeriod(out) }   // 模型补的句号同样去掉
+            if let reason = guardReason(original: cleaned, candidate: out) {
+                Log.write("polish: 拒绝改动（\(reason)），保留原文")
+                record(source: source, cleaned: cleaned, candidate: out, accepted: false, reason: reason, ms: ms)
+                return (cleaned, false)
+            }
             Log.write("polish: 完成 \(ms)ms \(cleaned.count)→\(out.count) 字")
+            record(source: source, cleaned: cleaned, candidate: out, accepted: true, reason: "", ms: ms)
             return (out, true)
         } catch {
             Log.write("polish: 请求失败 \(error.localizedDescription)，降级为规则清洗")
+            record(source: source, cleaned: cleaned, candidate: "", accepted: false, reason: error.localizedDescription, ms: Int(Date().timeIntervalSince(t0) * 1000))
             return (cleaned, false)
         }
+    }
+
+    // MARK: - 保守验收
+
+    /// 返回 nil 表示接受；否则返回拒绝原因。宁可保留原文，也不让模型改掉原意。
+    static func guardReason(original: String, candidate: String) -> String? {
+        let a = original.trimmingCharacters(in: .whitespacesAndNewlines)
+        let b = candidate.trimmingCharacters(in: .whitespacesAndNewlines)
+        if b.isEmpty { return "空结果" }
+        if b.count > max(120, a.count * 3 / 2 + 4) { return "篇幅膨胀 \(a.count)→\(b.count)" }
+        if a.count >= 8 && b.count < a.count / 2 { return "篇幅过短 \(a.count)→\(b.count)" }
+        // 否定词不能被增删：这是最常见的「意思翻转」（例如把「我想让你休息」改成「我不想让你休息」）
+        let neg: Set<Character> = ["不", "没", "别", "未", "无", "非", "勿", "莫"]
+        let negA = a.filter { neg.contains($0) }.count
+        let negB = b.filter { neg.contains($0) }.count
+        if negA != negB { return "否定词数量变化 \(negA)→\(negB)" }
+        // 英文/数字字样必须保住（忽略大小写与间隔符）
+        if asciiKey(a) != asciiKey(b) { return "英文/数字被改动" }
+        // 改动幅度设上限：防止模型顺手改写句子（删口头语/改错字远小于这个距离）
+        if a.count >= 6 {
+            let maxDist = max(2, a.count * 2 / 5)
+            let d = levenshtein(Array(a), Array(b))
+            if d > maxDist { return "改动过大（编辑距离 \(d) > \(maxDist)）" }
+        }
+        let meta = ["好的", "以下是", "润色后", "修正后", "原文：", "原文:"]
+        if meta.contains(where: { b.hasPrefix($0) }) || b.contains("```") { return "带解释或代码块" }
+        if !a.contains("\n") && b.contains("\n") { return "多出换行" }
+        return nil
+    }
+
+    private static func asciiKey(_ s: String) -> String {
+        var out = ""
+        for ch in s where ch.isASCII && (ch.isLetter || ch.isNumber) {
+            out.append(contentsOf: ch.lowercased())
+        }
+        return out
+    }
+
+    private static func levenshtein(_ a: [Character], _ b: [Character]) -> Int {
+        if a.isEmpty { return b.count }
+        if b.isEmpty { return a.count }
+        var prev = Array(0...b.count)
+        var cur = [Int](repeating: 0, count: b.count + 1)
+        for i in 1...a.count {
+            cur[0] = i
+            for j in 1...b.count {
+                let cost = a[i - 1] == b[j - 1] ? 0 : 1
+                cur[j] = min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + cost)
+            }
+            swap(&prev, &cur)
+        }
+        return prev[b.count]
+    }
+
+    private static let recordLock = NSLock()
+
+    /// 每次改动（含被拒的候选）都留一份本地账，可对比、可回退；只写本机数据目录
+    private static func record(source: String, cleaned: String, candidate: String, accepted: Bool, reason: String, ms: Int) {
+        recordLock.lock()
+        defer { recordLock.unlock() }
+        let obj: [String: Any] = [
+            "ts": ISO8601DateFormatter().string(from: Date()),
+            "source": source, "ms": ms,
+            "raw": cleaned, "candidate": candidate,
+            "accepted": accepted, "reason": reason
+        ]
+        guard let data = try? JSONSerialization.data(withJSONObject: obj),
+              let line = String(data: data, encoding: .utf8) else { return }
+        let url = Config.dir.appendingPathComponent("polish-log.jsonl")
+        if !FileManager.default.fileExists(atPath: url.path) {
+            FileManager.default.createFile(atPath: url.path, contents: nil)
+        }
+        guard let h = try? FileHandle(forWritingTo: url) else { return }
+        defer { try? h.close() }
+        try? h.seekToEnd()
+        try? h.write(contentsOf: Data((line + "\n").utf8))
     }
 }

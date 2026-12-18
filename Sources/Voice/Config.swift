@@ -11,6 +11,17 @@ struct Config: Codable {
     var polishBaseURL: String = "https://tokenhub.tencentmaas.com/v1"
     var polishModel: String = "deepseek-v4-flash-202605"
     var polishTimeout: Double = 6.0
+    /// 思考强度：默认 "none" 关闭推理（测试中同一个模型从 4s 降到 0.8s，且不会把额度全花在思考上导致正文为空）
+    var polishReasoningEffort: String = "none"
+    /// 听写是否等润色完再上屏：true 看到的就是改好的文本；false 先上屏原文、后台再替换
+    var polishBeforeInsert: Bool = true
+    /// 等润色结果的最长时间（秒）：超时就先上屏原文，不让人干等
+    var polishWaitBeforeInsert: Double = 2.5
+    /// 识别上下文词：交给端侧识别器做偏置，减少专名/术语的同音错字
+    var contextualStrings: [String] = [
+        "pp-hub", "pphub", "DSH", "DeepSeek", "tokenhub", "甄云", "choerodon", "天工",
+        "小红书", "抖音", "飞书", "Spring Boot", "Claude Code", "藏宝阁", "梦幻西游"
+    ]
     /// 凭据文件（按 `<KEY>` 行读取 API key，YAML 风格）
     var credentialsPath: String = "~/.dsh/.credentials.yaml"
     /// 固定替换表：识别结果落地前的硬纠正（专名/术语）
@@ -50,6 +61,10 @@ struct Config: Codable {
         polishBaseURL = v(.polishBaseURL, polishBaseURL)
         polishModel = v(.polishModel, polishModel)
         polishTimeout = v(.polishTimeout, polishTimeout)
+        polishReasoningEffort = v(.polishReasoningEffort, polishReasoningEffort)
+        polishBeforeInsert = v(.polishBeforeInsert, polishBeforeInsert)
+        polishWaitBeforeInsert = v(.polishWaitBeforeInsert, polishWaitBeforeInsert)
+        contextualStrings = v(.contextualStrings, contextualStrings)
         credentialsPath = v(.credentialsPath, credentialsPath)
         replacements = v(.replacements, replacements)
         hud = v(.hud, hud)

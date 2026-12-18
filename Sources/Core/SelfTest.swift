@@ -1,4 +1,5 @@
 import AppKit
+import AVFoundation
 
 /// 命令行自检：不启动菜单栏，只验证核心逻辑
 ///   pp-hub --selftest apps wx
@@ -7,7 +8,7 @@ enum SelfTest {
 
     static func run(_ args: [String]) -> Int32 {
         guard args.count >= 3 else {
-            print("用法: pp-hub --selftest apps <关键词> | image <文件路径>")
+            print("用法: pp-hub --selftest apps <关键词> | image <文件路径> | polish | voicefile <音频> | meeting <秒> | …")
             return 2
         }
         switch args[2] {
@@ -317,6 +318,135 @@ enum SelfTest {
                 for f in failures { print("❌ \(f)") }
                 return 1
             }
+
+        case "polish":
+            // 1) 保守验收的纯规则检查（不依赖网络）：该拒的必须拒
+            let guardCases: [(String, String, Bool)] = [
+                ("我打算睡觉了，耽我想让你休息啊", "我打算睡觉了，但我想让你休息啊", true),
+                ("我想让你休息", "我不想让你休息", false),             // 否定翻转
+                ("把 3 个文件发给张三", "把 4 个文件发给张三", false),   // 数字被改
+                ("用 Spring Boot 写接口", "用某种框架写接口", false),   // 术语被删
+                ("把这份文件发给张三", "请把这份资料交给张三处理", false), // 大改写
+                ("你好", "好的，以下是修正后的文本：你好", false),      // 带解释
+                ("今天天气不错", "今天天气不错。", true),
+            ]
+            var fails: [String] = []
+            for (a, b, wantOK) in guardCases {
+                let reason = Polisher.guardReason(original: a, candidate: b)
+                let ok = reason == nil
+                if ok != wantOK { fails.append("\(a) → \(b) 期望\(wantOK ? "通过" : "拒绝")，实际 reason=\(reason ?? "nil")") }
+            }
+            print("保守验收规则 \(guardCases.count) 条：\(fails.isEmpty ? "✅ 全部符合" : "❌ 有不符合")")
+            for f in fails { print("  ❌ \(f)") }
+
+            // 2) 真实模型实测（需要 config.polish 开启且有 tokenhub 凭据）
+            let cfg = Config.load()
+            let key = Credentials.tokenHubKey(cfg: cfg)
+            if cfg.polish, let key, !key.isEmpty {
+                let samples: [(text: String, mustContain: String, mustNotContain: String)] = [
+                    ("我打算睡觉了，耽我想让你休息啊，你看看有什么任务能让你干一个晚上的找找一找", "但", "耽"),
+                    ("皮皮哈吧就是现在对我说过的话，他不会做一些优化和这些语翼的一些修复啊，比如说他可以做得更好一点让整个句子更通顺，我说话的时候会有一些错别字或者识别错误", "语义", "语翼"),
+                ]
+                for sample in samples {
+                    var out = ""
+                    var polished = false
+                    var finished = false
+                    let t0 = Date()
+                    Task {
+                        let r = await Polisher.polish(sample.text, cfg: cfg, key: key, source: "selftest")
+                        out = r.text; polished = r.polished; finished = true
+                    }
+                    while !finished && Date().timeIntervalSince(t0) < 20 {
+                        RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+                    }
+                    let ms = Int(Date().timeIntervalSince(t0) * 1000)
+                    print("模型实测（\(ms)ms，polished=\(polished)，原文 \(sample.text.count) 字，结果 \(out.count) 字）：")
+                    print("  前：\(sample.text)")
+                    print("  后：\(out)")
+                    if !finished {
+                        fails.append("模型调用超时")
+                        continue
+                    }
+                    if !polished || !out.contains(sample.mustContain) || out.contains(sample.mustNotContain) {
+                        fails.append("模型输出不符合预期（需要含「\(sample.mustContain)」且不含「\(sample.mustNotContain)」）")
+                    }
+                    if let reason = Polisher.guardReason(original: Polisher.quickClean(sample.text), candidate: out) {
+                        fails.append("验收规则拒绝了模型输出：\(reason)")
+                    }
+                }
+            } else {
+                print("模型实测跳过：润色未开启或未找到 tokenhub 凭据")
+            }
+            print(fails.isEmpty ? "✅ 润色验收通过" : "❌ 润色验收有问题")
+            return fails.isEmpty ? 0 : 1
+
+        case "voicefile":
+            // 用可复现的音频文件走完整条链路：文件 → 端侧识别 → 规则清洗/模型校正
+            guard args.count > 3 else {
+                print("用法: pp-hub --selftest voicefile <音频路径> [--no-polish]")
+                return 2
+            }
+            let path = args[3]
+            let usePolished = !args.contains("--no-polish")
+            var failed = false
+            var done = false
+            Task {
+                do {
+                    let cfg = Config.load()
+                    let locale = cfg.locales.first ?? "zh-CN"
+                    let (format, session) = try await SpeechSession.bestFormat(for: locale, contextual: cfg.contextualStrings)
+                    try await session.start()
+                    let file = try AVAudioFile(forReading: URL(fileURLWithPath: path))
+                    let natural = file.processingFormat
+                    guard let conv = AVAudioConverter(from: natural, to: format) else {
+                        throw NSError(domain: "selftest", code: 1,
+                                      userInfo: [NSLocalizedDescriptionKey: "音频转换器创建失败"])
+                    }
+                    let ratio = format.sampleRate / natural.sampleRate
+                    let chunk: AVAudioFrameCount = 4096
+                    while file.framePosition < file.length {
+                        guard let inBuf = AVAudioPCMBuffer(pcmFormat: natural, frameCapacity: chunk) else { break }
+                        try file.read(into: inBuf)
+                        if inBuf.frameLength == 0 { break }
+                        let outCap = AVAudioFrameCount(Double(inBuf.frameLength) * ratio) + 256
+                        guard let outBuf = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: outCap) else { break }
+                        var err: NSError?
+                        var supplied = false
+                        let st = conv.convert(to: outBuf, error: &err) { _, status in
+                            if supplied { status.pointee = .noDataNow; return nil }
+                            supplied = true; status.pointee = .haveData; return inBuf
+                        }
+                        if let err { throw err }
+                        if st == .error { throw NSError(domain: "selftest", code: 2, userInfo: [NSLocalizedDescriptionKey: "音频转换失败"]) }
+                        if outBuf.frameLength > 0 { session.feed(outBuf) }
+                        if st == .endOfStream { break }
+                    }
+                    if let tail = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 4096) {
+                        var err: NSError?
+                        _ = conv.convert(to: tail, error: &err) { _, status in status.pointee = .endOfStream; return nil }
+                        if tail.frameLength > 0 { session.feed(tail) }
+                    }
+                    let raw = await session.finish(timeout: 12)
+                    print("转写原文：\(raw)")
+                    if usePolished {
+                        let key = Credentials.tokenHubKey(cfg: cfg)
+                        let t0 = Date()
+                        let (fixed, ok) = await Polisher.polish(raw, cfg: cfg, key: key, source: "selftest-voicefile")
+                        print("校正后（\(ok ? "模型" : "规则/原文")，\(Int(Date().timeIntervalSince(t0) * 1000))ms）：\(fixed)")
+                        print("是否改动：\(fixed == raw ? "否" : "是")")
+                    }
+                } catch {
+                    print("❌ \(error)")
+                    failed = true
+                }
+                done = true
+            }
+            let t0 = Date()
+            while !done && Date().timeIntervalSince(t0) < 60 {
+                RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+            }
+            if !done { print("❌ 超时"); return 1 }
+            return failed ? 1 : 0
 
         case "files":
             let kw = args.count > 3 ? args[3] : "报告"

@@ -31,6 +31,14 @@ final class MeetingRecorder {
     private var chars = 0
     private(set) var isRunning = false
 
+    private var header = ""
+    private var segmentLines: [(time: String, raw: String)] = []
+    private var corrections: [Int: String] = [:]
+    private let recordsLock = NSLock()
+    private var pendingCorrections = 0
+    private var polishChain: Task<Void, Never>?
+    private var polishKey: String?
+
     /// HUD 用的实时信息
     var onLevel: ((Float) -> Void)?
     var onText: ((String) -> Void)?
@@ -64,6 +72,13 @@ final class MeetingRecorder {
         startedAt = Date()
         segments = 0
         chars = 0
+        recordsLock.lock()
+        segmentLines = []
+        corrections = [:]
+        pendingCorrections = 0
+        recordsLock.unlock()
+        polishChain = nil
+        polishKey = cfg.polish ? Credentials.tokenHubKey(cfg: cfg) : nil
 
         let fmt = DateFormatter()
         fmt.dateFormat = "yyyy-MM-dd HH:mm"
@@ -78,8 +93,9 @@ final class MeetingRecorder {
 
         """
         write(body)
+        header = body
 
-        let format = try await SpeechSession.audioFormat(for: locale)
+        let format = try await SpeechSession.audioFormat(for: locale, contextual: cfg.contextualStrings)
         let s = try await makeStartedSession()
         session = s
 
@@ -122,13 +138,51 @@ final class MeetingRecorder {
         }
         session = nil
 
+        // 后台校正追赶（最多等 4 秒；没赶上的段落保留原文，不丢内容）
+        let deadline = Date().addingTimeInterval(4)
+        while Date() < deadline {
+            recordsLock.lock(); let pending = pendingCorrections; recordsLock.unlock()
+            if pending <= 0 { break }
+            try? await Task.sleep(nanoseconds: 50_000_000)
+        }
+
+        recordsLock.lock()
+        let lines = segmentLines
+        let corr = corrections
+        recordsLock.unlock()
+
         let fmt = DateFormatter()
         fmt.dateFormat = "HH:mm"
         let mins = Int(seconds) / 60
-        write("\n---\n\n结束 \(fmt.string(from: Date()))，时长 \(mins) 分 \(Int(seconds) % 60) 秒，\(segments) 段，\(chars) 字\n")
+        var fixedChars = 0
+        var correctedCount = 0
+        var rawBody = header
+        var fixedBody = header
+        for (i, line) in lines.enumerated() {
+            rawBody += "- **[\(line.time)]** \(line.raw)\n"
+            let fixed = corr[i] ?? line.raw
+            if fixed != line.raw { correctedCount += 1 }
+            fixedChars += fixed.count
+            fixedBody += "- **[\(line.time)]** \(fixed)\n"
+        }
+        let footer = "\n---\n\n结束 \(fmt.string(from: Date()))，时长 \(mins) 分 \(Int(seconds) % 60) 秒，\(segments) 段，\(fixedChars) 字\n"
+        chars = fixedChars
+
         handle?.synchronizeFile()
         try? handle?.close()
         handle = nil
+
+        if let url = fileURL {
+            if correctedCount > 0 {
+                let rawURL = url.deletingLastPathComponent()
+                    .appendingPathComponent(url.deletingPathExtension().lastPathComponent + "--原始.md")
+                try? (rawBody + footer).write(to: rawURL, atomically: true, encoding: .utf8)
+                try? (fixedBody + footer).write(to: url, atomically: true, encoding: .utf8)
+                Log.write("meeting: 校正 \(correctedCount)/\(lines.count) 段（原文备份 \(rawURL.lastPathComponent)）")
+            } else {
+                try? (fixedBody + footer).write(to: url, atomically: true, encoding: .utf8)
+            }
+        }
 
         let summary = Summary(path: fileURL?.path ?? "", seconds: seconds, segments: segments, chars: chars)
         Log.write("meeting: 结束，时长 \(mins)m\(Int(seconds) % 60)s / \(segments) 段 / \(chars) 字 → \(summary.path)")
@@ -138,7 +192,7 @@ final class MeetingRecorder {
     // MARK: - 内部
 
     private func makeStartedSession() async throws -> SpeechSession {
-        let s = try await SpeechSession.bestFormat(for: locale, contextual: []).1
+        let s = try await SpeechSession.bestFormat(for: locale, contextual: cfg.contextualStrings).1
         s.onSegment = { [weak self] seg in self?.appendSegment(seg) }
         s.onVolatile = { [weak self] live in self?.onText?(live) }
         s.onError = { err in Log.write("meeting: asr 错误 \(err)") }
@@ -167,8 +221,32 @@ final class MeetingRecorder {
         chars += text.count
         let fmt = DateFormatter()
         fmt.dateFormat = "HH:mm:ss"
-        write("- **[\(fmt.string(from: Date()))]** \(text)\n")
+        let ts = fmt.string(from: Date())
+        write("- **[\(ts)]** \(text)\n")
         onSegment?(text)
+        recordsLock.lock()
+        segmentLines.append((ts, text))
+        let idx = segmentLines.count - 1
+        recordsLock.unlock()
+        scheduleCorrection(text: text, index: idx)
+    }
+
+    private func scheduleCorrection(text: String, index: Int) {
+        guard let key = polishKey, !key.isEmpty else { return }
+        let prev = polishChain
+        recordsLock.lock(); pendingCorrections += 1; recordsLock.unlock()
+        polishChain = Task { [weak self] in
+            await prev?.value
+            guard let self else { return }
+            let (out, ok) = await Polisher.polish(text, cfg: self.cfg, key: key,
+                                                  keepEndPeriod: true, source: "meeting")
+            if ok {
+                self.recordsLock.lock()
+                self.corrections[index] = out
+                self.recordsLock.unlock()
+            }
+            self.recordsLock.lock(); self.pendingCorrections -= 1; self.recordsLock.unlock()
+        }
     }
 
     private func write(_ s: String) {

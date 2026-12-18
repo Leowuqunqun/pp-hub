@@ -7,6 +7,7 @@ import Foundation
 final class SpeechSession {
     let analyzer: SpeechAnalyzer
     let transcriber: SpeechTranscriber
+    private let contextual: [String]
     private let stream: AsyncStream<AnalyzerInput>
     private let continuation: AsyncStream<AnalyzerInput>.Continuation
     private var startTask: Task<Void, Never>?
@@ -32,13 +33,13 @@ final class SpeechSession {
             throw NSError(domain: "TypelessCore", code: 10,
                           userInfo: [NSLocalizedDescriptionKey: "无法取得端侧模型的音频格式"])
         }
-        let session = SpeechSession(transcriber: transcriber, format: format)
+        let session = SpeechSession(transcriber: transcriber, format: format, contextual: contextual)
         return (format, session)
     }
 
     /// 只取格式（启动预热用）
-    static func audioFormat(for localeID: String) async throws -> AVAudioFormat {
-        let transcriber = try await makeTranscriber(localeID: localeID, contextual: [])
+    static func audioFormat(for localeID: String, contextual: [String] = []) async throws -> AVAudioFormat {
+        let transcriber = try await makeTranscriber(localeID: localeID, contextual: contextual)
         guard let format = await SpeechAnalyzer.bestAvailableAudioFormat(compatibleWith: [transcriber]) else {
             throw NSError(domain: "TypelessCore", code: 10,
                           userInfo: [NSLocalizedDescriptionKey: "无法取得端侧模型的音频格式"])
@@ -61,8 +62,9 @@ final class SpeechSession {
         return transcriber
     }
 
-    init(transcriber: SpeechTranscriber, format: AVAudioFormat) {
+    init(transcriber: SpeechTranscriber, format: AVAudioFormat, contextual: [String] = []) {
         self.transcriber = transcriber
+        self.contextual = contextual
         let (stream, continuation) = AsyncStream<AnalyzerInput>.makeStream()
         self.stream = stream
         self.continuation = continuation
@@ -108,6 +110,17 @@ final class SpeechSession {
             }
         }
         let analyzer = self.analyzer
+        if !contextual.isEmpty {
+            // 端侧偏置：把专名/术语先告诉识别器，减少「同音字」级别的专名错误
+            let ctx = AnalysisContext()
+            ctx.contextualStrings[.general] = contextual
+            do {
+                try await analyzer.setContext(ctx)
+                Log.write("asr: 上下文词 \(contextual.count) 个已加载")
+            } catch {
+                Log.write("asr: 上下文词设置失败 \(error.localizedDescription)")
+            }
+        }
         startTask = Task {
             do {
                 try await analyzer.start(inputSequence: self.stream)

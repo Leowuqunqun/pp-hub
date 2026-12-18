@@ -79,6 +79,10 @@ enum CtlEngine {
         case "status":
             out = "辅助功能：\(AXIsProcessTrusted() ? "已授权" : "未授权")"
 
+        case "tapcmd":
+            // 模拟「轻点右 ⌘」——听写开关的仪表盘测试入口
+            out = tapRightCommand() ? "已轻点右 ⌘" : "发送失败"
+
         default:
             out = "未知动作：\(action)"
         }
@@ -90,6 +94,20 @@ enum CtlEngine {
     }
 
     // MARK: - 按键
+
+    static func tapRightCommand() -> Bool {
+        let src = CGEventSource(stateID: .hidSystemState)
+        guard let down = CGEvent(keyboardEventSource: src, virtualKey: 54, keyDown: true),
+              let up = CGEvent(keyboardEventSource: src, virtualKey: 54, keyDown: false) else { return false }
+        down.type = .flagsChanged
+        down.flags = .maskCommand
+        up.type = .flagsChanged
+        up.flags = []
+        down.post(tap: .cghidEventTap)
+        usleep(80_000)
+        up.post(tap: .cghidEventTap)
+        return true
+    }
 
     private static let keyCodes: [String: CGKeyCode] = [
         "a":0,"s":1,"d":2,"f":3,"h":4,"g":5,"z":6,"x":7,"c":8,"v":9,"b":11,"q":12,"w":13,"e":14,
