@@ -448,6 +448,39 @@ enum SelfTest {
             if !done { print("❌ 超时"); return 1 }
             return failed ? 1 : 0
 
+        case "summary":
+            // 对一段会议转写文件生成要点纪要（只打印，不改源文件）
+            guard args.count > 3 else {
+                print("用法: pp-hub --selftest summary <转写文件>")
+                return 2
+            }
+            let path = args[3]
+            var done = false
+            var result: String? = nil
+            Task {
+                do {
+                    let text = try String(contentsOfFile: path, encoding: .utf8)
+                    let cfg = Config.load()
+                    let key = Credentials.tokenHubKey(cfg: cfg)
+                    result = await Polisher.summarize(transcript: text, cfg: cfg, key: key)
+                } catch {
+                    print("❌ 读取失败 \(error)")
+                }
+                done = true
+            }
+            let t0 = Date()
+            while !done && Date().timeIntervalSince(t0) < 90 {
+                RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+            }
+            if !done { print("❌ 超时"); return 1 }
+            guard let result, !result.isEmpty else {
+                print("❌ 摘要为空或生成失败")
+                return 1
+            }
+            print("摘要：")
+            print(result)
+            return 0
+
         case "files":
             let kw = args.count > 3 ? args[3] : "报告"
             var out: [FileSearch.Hit] = []

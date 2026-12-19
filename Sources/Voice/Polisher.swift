@@ -256,4 +256,127 @@ enum Polisher {
         try? h.seekToEnd()
         try? h.write(contentsOf: Data((line + "\n").utf8))
     }
+
+    // MARK: - 会议纪要
+
+    private static let summarySystemPrompt = """
+    你是会议纪要助手。下面是会议语音转写（可能含少量识别错误），请提炼要点，用中文输出。
+    规则：
+    1. 只输出要点本身，每条一行，以 "- " 开头；总共 3 到 8 条。
+    2. 只使用原文里的信息，不编造、不补充原文没有的事实；保留关键数字、人名、结论、待办。
+    3. 不逐句复述，不写开场白/结尾/解释/标题。
+    4. 如果内容太少或不构成会议，就输出一条忠于原文的要点。
+    """
+
+    private static let chunkSystemPrompt = """
+    你是会议纪要助手。请把下面这段会议转写提炼为 3 到 6 条中文要点，每条一行、以 "- " 开头。
+    只使用原文信息，不编造，不补充原文没有的事实；保留关键数字、人名、决定与待办；不要解释或标题。
+    """
+
+    /// 会议要点：短转写一次调用；长转写分块提炼后再合并。失败返回 nil（调用方保留原转写）
+    static func summarize(transcript: String, cfg: Config, key: String?) async -> String? {
+        let text = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty, let key, !key.isEmpty else { return nil }
+        let t0 = Date()
+        if text.count <= 3500 {
+            guard let out = await chat(system: summarySystemPrompt, user: text, cfg: cfg, key: key, maxTokens: 700) else {
+                Log.write("summary: 生成失败（保留原转写）")
+                return nil
+            }
+            let clean = cleanSummary(out)
+            guard !clean.isEmpty else { Log.write("summary: 结果为空（保留原转写）"); return nil }
+            Log.write("summary: 完成 \(Int(Date().timeIntervalSince(t0) * 1000))ms 输入 \(text.count) 字 → 要点 \(clean.count) 字")
+            return clean
+        }
+        var chunks: [String] = []
+        var cur = ""
+        for line in text.split(separator: "\n", omittingEmptySubsequences: false) {
+            let l = String(line)
+            if cur.count + l.count + 1 > 3000, !cur.isEmpty {
+                chunks.append(cur); cur = ""
+            }
+            cur += (cur.isEmpty ? "" : "\n") + l
+        }
+        if !cur.isEmpty { chunks.append(cur) }
+        var notes: [String] = []
+        for chunk in chunks {
+            if let out = await chat(system: chunkSystemPrompt, user: chunk, cfg: cfg, key: key, maxTokens: 500) {
+                let c = cleanSummary(out)
+                if !c.isEmpty { notes.append(c) }
+            }
+        }
+        guard !notes.isEmpty else { Log.write("summary: 分块提炼全失败（保留原转写）"); return nil }
+        let mergedInput = notes.joined(separator: "\n")
+        if let final = await chat(system: summarySystemPrompt, user: mergedInput, cfg: cfg, key: key, maxTokens: 700) {
+            let clean = cleanSummary(final)
+            if !clean.isEmpty {
+                Log.write("summary: 完成 \(Int(Date().timeIntervalSince(t0) * 1000))ms 输入 \(text.count) 字（\(chunks.count) 块）→ 要点 \(clean.count) 字")
+                return clean
+            }
+        }
+        let fallback = cleanSummary(mergedInput)
+        Log.write("summary: 合并失败，使用分块要点（保留原转写）")
+        return fallback.isEmpty ? nil : fallback
+    }
+
+    private static func cleanSummary(_ raw: String) -> String {
+        var s = raw.replacingOccurrences(of: "```", with: "").trimmingCharacters(in: .whitespacesAndNewlines)
+        var lines = s.split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+        lines = lines.filter { !$0.hasPrefix("#") && !$0.hasPrefix("会议纪要") && !$0.hasPrefix("要点：") }
+        lines = lines.map { line -> String in
+            let l = line.replacingOccurrences(of: "•", with: "-").replacingOccurrences(of: "* ", with: "- ")
+            if l.hasPrefix("- ") { return l }
+            if l.hasPrefix("①") || l.hasPrefix("②") { return "- " + l }
+            return l.count <= 80 ? "- " + l : l
+        }
+        s = lines.joined(separator: "\n")
+        return s
+    }
+
+    private static func chat(system: String, user: String, cfg: Config, key: String, maxTokens: Int) async -> String? {
+        let urlStr = cfg.polishBaseURL.hasSuffix("/") ? "\(cfg.polishBaseURL)chat/completions" : "\(cfg.polishBaseURL)/chat/completions"
+        guard let url = URL(string: urlStr) else { return nil }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.timeoutInterval = max(cfg.polishTimeout, 15)
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
+        var body: [String: Any] = [
+            "model": cfg.polishModel,
+            "temperature": 0.2,
+            "max_tokens": maxTokens,
+            "stream": false,
+            "messages": [
+                ["role": "system", "content": system],
+                ["role": "user", "content": user]
+            ]
+        ]
+        let effort = cfg.polishReasoningEffort.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !effort.isEmpty { body["reasoning_effort"] = effort }
+        guard let data = try? JSONSerialization.data(withJSONObject: body) else { return nil }
+        req.httpBody = data
+        do {
+            let (respData, resp) = try await URLSession.shared.data(for: req)
+            guard let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+                Log.write("summary: HTTP \((resp as? HTTPURLResponse)?.statusCode ?? -1)")
+                return nil
+            }
+            guard let obj = try? JSONSerialization.jsonObject(with: respData) as? [String: Any],
+                  let choices = obj["choices"] as? [[String: Any]],
+                  let msg = choices.first?["message"] as? [String: Any],
+                  let content = msg["content"] as? String else {
+                Log.write("summary: 响应结构异常")
+                return nil
+            }
+            let out = content.trimmingCharacters(in: .whitespacesAndNewlines)
+            if out.isEmpty {
+                Log.write("summary: 响应无正文（finish=\(choices.first?["finish_reason"] as? String ?? "-")）")
+                return nil
+            }
+            return out
+        } catch {
+            Log.write("summary: 请求失败 \(error.localizedDescription)")
+            return nil
+        }
+    }
 }

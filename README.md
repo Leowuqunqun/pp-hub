@@ -82,6 +82,7 @@ build/pp-hub.app/Contents/MacOS/pp-hub --selftest snaps           # 吸附几何
 build/pp-hub.app/Contents/MacOS/pp-hub --selftest offline         # 断网降级
 build/pp-hub.app/Contents/MacOS/pp-hub --selftest polish          # 纠错保守验收 + 模型实测
 build/pp-hub.app/Contents/MacOS/pp-hub --selftest voicefile 音频.aiff # 音频文件 → 转写 + 纠错对比
+build/pp-hub.app/Contents/MacOS/pp-hub --selftest summary 会议.md  # 会议转写 → 要点纪要
 build/pp-hub.app/Contents/MacOS/pp-hub --selftest meeting 5       # 会议记录（录 5 秒）
 build/pp-hub.app/Contents/MacOS/pp-hub --selftest clip            # 剪贴板往返
 build/pp-hub.app/Contents/MacOS/pp-hub --selftest panel           # 结果分组与下标换算
@@ -137,6 +138,8 @@ open "pphub://diag-files?kw=网易"                                  # 应用内
 听写是「说完立刻上屏」，几百字以内；会议是「边录边落盘」，按段追加到 `~/Documents/pp-hub 会议/<日期>--<时间>--会议.md`，每 5 分钟轮换识别会话（防内存上涨与识别漂移）。两者互斥——麦克风只有一只。
 
 会议记录不上屏。听写与会议都走同一套纠错：先规则清洗（空格、口头语、句末标点），再在开启模型润色时按段改错/顺句；听写会在上屏前等一小段（默认 2.5 秒，`polishWaitBeforeInsert`），赶得上就直接上屏改好的文本，赶不上先上屏原文、后台再替换。会议在停止时等待后台校正（最多 4 秒），有改动就把原文另存为 `<同名>--原始.md`，主文件写校正版；没赶上或未通过保守验收的段落保留原文。
+
+会议停止后还会自动生成要点纪要，写到同目录的 `<同名>--纪要.md`（不改会议转写文件，删掉纪要文件即可回退）。它复用 `polish` 开关与同一个模型配置，可用 `config.json` 的 `meetingSummary` 单独关闭；转写超过 3500 字会先分块提炼再合并；模型失败就不生成文件，原转写不受影响。
 
 模型纠错的保守验收（`Polisher.guardReason`）：否定词数量、英文/数字字样不得变化；篇幅不能暴涨/腰斩；不能带解释或代码块。任何一项不通过就保留原文，并把候选写入 `polish-log.jsonl`。`reasoning_effort` 默认 `none`（关闭思考型模型的推理，既快又避免正文被思考耗尽）。
 

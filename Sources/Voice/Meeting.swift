@@ -184,6 +184,41 @@ final class MeetingRecorder {
             }
         }
 
+        // 自动纪要：单独写 <同名>--纪要.md，不改原转写；失败就不生成，删掉这个文件即可回退
+        if cfg.polish, cfg.meetingSummary, let key = polishKey, !key.isEmpty,
+           let url = fileURL, !lines.isEmpty {
+            let fixedText = lines.enumerated().map { corr[$0.offset] ?? $0.element.raw }.joined(separator: "\n")
+            if !fixedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                let cfgCopy = cfg
+                let baseName = url.deletingPathExtension().lastPathComponent
+                let dir = url.deletingLastPathComponent()
+                let sourceName = url.lastPathComponent
+                Log.write("meeting: 开始生成要点纪要…")
+                Task.detached(priority: .utility) {
+                    guard let summary = await Polisher.summarize(transcript: fixedText, cfg: cfgCopy, key: key) else {
+                        Log.write("meeting: 摘要未生成（保留原转写）")
+                        return
+                    }
+                    let summaryURL = dir.appendingPathComponent(baseName + "--纪要.md")
+                    let body = """
+                    # 会议纪要
+
+                    - 来源：\(sourceName)
+                    - 生成：自动（模型），仅供参考，可能有误
+
+                    \(summary)
+
+                    """
+                    do {
+                        try body.write(to: summaryURL, atomically: true, encoding: .utf8)
+                        Log.write("meeting: 纪要已生成 \(summary.count) 字 → \(summaryURL.lastPathComponent)")
+                    } catch {
+                        Log.write("meeting: 纪要写入失败 \(error.localizedDescription)")
+                    }
+                }
+            }
+        }
+
         let summary = Summary(path: fileURL?.path ?? "", seconds: seconds, segments: segments, chars: chars)
         Log.write("meeting: 结束，时长 \(mins)m\(Int(seconds) % 60)s / \(segments) 段 / \(chars) 字 → \(summary.path)")
         return summary
