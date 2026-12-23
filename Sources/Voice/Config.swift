@@ -22,7 +22,8 @@ struct Config: Codable {
     /// 识别上下文词：交给端侧识别器做偏置，减少专名/术语的同音错字
     var contextualStrings: [String] = [
         "pp-hub", "pphub", "DSH", "DeepSeek", "tokenhub", "甄云", "choerodon", "天工",
-        "小红书", "抖音", "飞书", "Spring Boot", "Claude Code", "藏宝阁", "梦幻西游"
+        "小红书", "抖音", "飞书", "Spring Boot", "Claude Code", "藏宝阁", "梦幻西游",
+        "企业微信", "Agent", "GitHub", "AI", "skill", "Excel"
     ]
     /// 凭据文件（按 `<KEY>` 行读取 API key，YAML 风格）
     var credentialsPath: String = "~/.dsh/.credentials.yaml"

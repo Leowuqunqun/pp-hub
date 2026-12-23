@@ -81,13 +81,55 @@ enum Polisher {
     规则：
     1. 只输出润色后的最终文本本身。不要解释、不要引号、不要 markdown、不要前缀。
     2. 严格保留原意与信息量，不增删事实，不做扩写或总结。
-    3. 必须结合上下文修正明显的同音错别字（例如「语翼」应为「语义」、「耽」应为「但」、「找找一找」应为「找一找」），只要它让句子不通顺或意思明显不对；拿不准的不要改。
+    3. 必须结合上下文修正明显的同音错别字（例如「语翼」应为「语义」、「耽」应为「但」、「找找一找」应为「找一找」、「A人」应为「AI」），只要它让句子不通顺或意思明显不对；拿不准的不要改。
     4. 去掉口头语（嗯、呃、那个、就是说）与无意义重复。
     5. 修正标点与断句；保持原语言（中文 / 英文 / 中英混说时各自保持）。
-    6. 数字、专有名词、代码与技术术语优先保留原样；不要改写句子的意思。
+    6. 数字必须原样保留；专有名词、代码与技术术语优先采用下方上下文词表里的写法；英文术语明显是识别错字时按常见写法或词表修正（如 asent→agent、gethub→GitHub），不要改写句子的意思。
     7. 若原文已经通顺、没有明显错字，原样返回。
     8. 原文结尾没有标点时不要自行补句号；只有原文是完整的长句子才允许保留句号。
     """
+
+    /// 常用英文/专名兜底词表：即使 owner 自定义了上下文词，也允许把这几类明显识别错字改对。
+    private static let builtinGlossary: [String] = [
+        "pp-hub", "pphub", "DSH", "DeepSeek", "tokenhub", "Agent", "GitHub",
+        "AI", "skill", "Excel", "Spring Boot", "Claude Code", "OK"
+    ]
+
+    /// 上下文词 + 固定替换表 + 内置专名，去重后保持原写法（提示词里给模型看）。
+    static func glossary(for cfg: Config) -> [String] {
+        var seen = Set<String>()
+        var out: [String] = []
+        let all = cfg.contextualStrings
+            + cfg.replacements.keys.sorted()
+            + cfg.replacements.values.sorted()
+            + builtinGlossary
+        for raw in all {
+            let t = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !t.isEmpty else { continue }
+            if seen.insert(t.lowercased()).inserted { out.append(t) }
+        }
+        return out
+    }
+
+    /// 把词表拆成小写 ASCII 字母/数字 token，供验收判断「新出现的英文词是不是认识的」。
+    static func asciiTokens(_ s: String) -> [String] {
+        var out: [String] = []
+        var cur = ""
+        for ch in s {
+            if ch.isASCII && (ch.isLetter || ch.isNumber) {
+                cur.append(contentsOf: ch.lowercased())
+            } else if !cur.isEmpty {
+                out.append(cur)
+                cur = ""
+            }
+        }
+        if !cur.isEmpty { out.append(cur) }
+        return out
+    }
+
+    static func glossaryTokens(for cfg: Config) -> Set<String> {
+        Set(glossary(for: cfg).flatMap { asciiTokens($0) })
+    }
 
     /// 模型对短句擅自补句号时，把句号去回去（原文本来没有）
     private static func stripUnwantedPeriod(original: String, polished: String) -> String {
@@ -108,6 +150,10 @@ enum Polisher {
 
         let urlStr = cfg.polishBaseURL.hasSuffix("/") ? "\(cfg.polishBaseURL)chat/completions" : "\(cfg.polishBaseURL)/chat/completions"
         guard let url = URL(string: urlStr) else { return (cleaned, false) }
+        let terms = glossary(for: cfg)
+        let userContent = terms.isEmpty
+            ? cleaned
+            : "上下文词表（遇到发音相近的词优先采用这些写法）：\n\(terms.joined(separator: "、"))\n\n原始文本：\n\(cleaned)"
 
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
@@ -124,7 +170,7 @@ enum Polisher {
             "stream": false,
             "messages": [
                 ["role": "system", "content": systemPrompt],
-                ["role": "user", "content": cleaned]
+                ["role": "user", "content": userContent]
             ]
         ]
         let effort = cfg.polishReasoningEffort.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -166,7 +212,7 @@ enum Polisher {
             if out.isEmpty { return (cleaned, false) }
             out = stripUnwantedPeriod(original: cleaned, polished: out)
             if !keepEndPeriod { out = stripTrailingPeriod(out) }   // 模型补的句号同样去掉
-            if let reason = guardReason(original: cleaned, candidate: out) {
+            if let reason = guardReason(original: cleaned, candidate: out, glossary: glossaryTokens(for: cfg)) {
                 Log.write("polish: 拒绝改动（\(reason)），保留原文")
                 record(source: source, cleaned: cleaned, candidate: out, accepted: false, reason: reason, ms: ms)
                 return (cleaned, false)
@@ -185,6 +231,11 @@ enum Polisher {
 
     /// 返回 nil 表示接受；否则返回拒绝原因。宁可保留原文，也不让模型改掉原意。
     static func guardReason(original: String, candidate: String) -> String? {
+        let builtin = Set(builtinGlossary.flatMap { asciiTokens($0) })
+        return guardReason(original: original, candidate: candidate, glossary: builtin)
+    }
+
+    static func guardReason(original: String, candidate: String, glossary: Set<String>) -> String? {
         let a = original.trimmingCharacters(in: .whitespacesAndNewlines)
         let b = candidate.trimmingCharacters(in: .whitespacesAndNewlines)
         if b.isEmpty { return "空结果" }
@@ -195,8 +246,26 @@ enum Polisher {
         let negA = a.filter { neg.contains($0) }.count
         let negB = b.filter { neg.contains($0) }.count
         if negA != negB { return "否定词数量变化 \(negA)→\(negB)" }
-        // 英文/数字字样必须保住（忽略大小写与间隔符）
-        if asciiKey(a) != asciiKey(b) { return "英文/数字被改动" }
+        // 数字必须完全一致；英文字母允许按上下文词表做小范围纠错（忽略大小写与间隔符）
+        let digitsA = a.filter { $0.isASCII && $0.isNumber }
+        let digitsB = b.filter { $0.isASCII && $0.isNumber }
+        if digitsA != digitsB { return "数字被改动" }
+        let keyA = asciiKey(a)
+        let keyB = asciiKey(b)
+        if keyA != keyB {
+            let rawTokens = asciiTokens(a)
+            let candTokens = asciiTokens(b)
+            if candTokens.count < rawTokens.count { return "英文/数字被改动" }
+            let rawSet = Set(rawTokens)
+            for tok in candTokens where !rawSet.contains(tok) {
+                if !glossary.contains(tok) { return "英文/数字被改动" }
+            }
+            let d = levenshtein(Array(keyA), Array(keyB))
+            // 纯中文原文被改写成含英文词（如「皮皮哈吧」→「pp-hub」）时，新词已在词表里就看全句编辑距离兜底；
+            // 原文本来就有英文时，只允许英文 key 改动不超过 3 个字母。
+            let limit = keyA.isEmpty ? keyB.count : 3
+            if d > limit { return "英文改动过大（编辑距离 \(d)）" }
+        }
         // 改动幅度设上限：防止模型顺手改写句子（删口头语/改错字远小于这个距离）
         if a.count >= 6 {
             let maxDist = max(2, a.count * 2 / 5)

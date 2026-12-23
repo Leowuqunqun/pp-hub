@@ -329,6 +329,10 @@ enum SelfTest {
                 ("把这份文件发给张三", "请把这份资料交给张三处理", false), // 大改写
                 ("你好", "好的，以下是修正后的文本：你好", false),      // 带解释
                 ("今天天气不错", "今天天气不错。", true),
+                ("研究所有的 asent 都是错的", "研究所有的 agent 都是错的", true), // 英文术语纠错
+                ("在 gethub 上建仓库", "在 GitHub 上建仓库", true),
+                ("让 A 人运行", "让 AI 运行", true),
+                ("使用 Agentl 写脚本", "使用 Agent 写脚本", true),
             ]
             var fails: [String] = []
             for (a, b, wantOK) in guardCases {

@@ -231,7 +231,7 @@ final class VoiceController {
                     prePolished = true
                     Log.write("voice: 润色前置生效，直接用润色稿上屏")
                 } else {
-                    Log.write("voice: 润色前置未在 \(Int(quickCfg.polishTimeout * 1000))ms 内返回，先上屏原文")
+                    Log.write("voice: 润色前置未生效（可能被验收拒绝、超时或请求失败，详见 polish 日志），先上屏原文")
                 }
             } else if self.cfg.polish, key == nil {
                 Log.write("voice: 未找到 tokenhub 凭据，只做规则清洗")
