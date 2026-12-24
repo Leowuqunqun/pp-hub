@@ -48,6 +48,9 @@ enum Injector {
         return NSRange(location: range.location, length: 0)
     }
 
+    /// 给联想上下文读光标位置；写操作仍只走 insert/refine。
+    static func caretLocation(_ el: AXUIElement) -> NSRange? { caret(el) }
+
     private static func setCaret(_ el: AXUIElement, _ range: NSRange) -> Bool {
         var cfRange = CFRange(location: range.location, length: range.length)
         guard let axValue = AXValueCreate(.cfRange, &cfRange) else { return false }

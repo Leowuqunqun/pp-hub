@@ -87,6 +87,7 @@ enum Polisher {
     6. 数字必须原样保留；专有名词、代码与技术术语优先采用下方上下文词表里的写法；英文术语明显是识别错字时按常见写法或词表修正（如 asent→agent、gethub→GitHub），不要改写句子的意思。
     7. 若原文已经通顺、没有明显错字，原样返回。
     8. 原文结尾没有标点时不要自行补句号；只有原文是完整的长句子才允许保留句号。
+    9. 可参考输入上下文里的当前应用、光标前后文本与历史常用写法判断同音词、专名和句子衔接；只输出本次要插入的文本，不要复述前文或重复后文，不要补写原话没有的事实、数字或承诺。
     """
 
     /// 常用英文/专名兜底词表：即使 owner 自定义了上下文词，也允许把这几类明显识别错字改对。
@@ -144,16 +145,24 @@ enum Polisher {
 
     /// 返回：润色结果；失败或超时则返回规则清洗后的原文
     static func polish(_ raw: String, cfg: Config, key: String?,
-                       keepEndPeriod: Bool = false, source: String = "dictation") async -> (text: String, polished: Bool) {
+                       keepEndPeriod: Bool = false, source: String = "dictation",
+                       context: VoiceContext.Snapshot? = nil) async -> (text: String, polished: Bool) {
         let cleaned = quickClean(raw, replacements: cfg.replacements, keepEndPeriod: keepEndPeriod)
         guard cfg.polish, cleaned.count > 1, let key, !key.isEmpty else { return (cleaned, false) }
 
         let urlStr = cfg.polishBaseURL.hasSuffix("/") ? "\(cfg.polishBaseURL)chat/completions" : "\(cfg.polishBaseURL)/chat/completions"
         guard let url = URL(string: urlStr) else { return (cleaned, false) }
         let terms = glossary(for: cfg)
-        let userContent = terms.isEmpty
-            ? cleaned
-            : "上下文词表（遇到发音相近的词优先采用这些写法）：\n\(terms.joined(separator: "、"))\n\n原始文本：\n\(cleaned)"
+        var parts: [String] = []
+        if !terms.isEmpty {
+            parts.append("上下文词表（遇到发音相近的词优先采用这些写法）：\n\(terms.joined(separator: "、"))")
+        }
+        if let context {
+            let block = VoiceContext.promptBlock(context).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !block.isEmpty { parts.append(block) }
+        }
+        parts.append("原始文本：\n\(cleaned)")
+        let userContent = parts.joined(separator: "\n\n")
 
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
@@ -242,9 +251,8 @@ enum Polisher {
         if b.count > max(120, a.count * 3 / 2 + 4) { return "篇幅膨胀 \(a.count)→\(b.count)" }
         if a.count >= 8 && b.count < a.count / 2 { return "篇幅过短 \(a.count)→\(b.count)" }
         // 否定词不能被增删：这是最常见的「意思翻转」（例如把「我想让你休息」改成「我不想让你休息」）
-        let neg: Set<Character> = ["不", "没", "别", "未", "无", "非", "勿", "莫"]
-        let negA = a.filter { neg.contains($0) }.count
-        let negB = b.filter { neg.contains($0) }.count
+        let negA = negationCount(a)
+        let negB = negationCount(b)
         if negA != negB { return "否定词数量变化 \(negA)→\(negB)" }
         // 数字必须完全一致；英文字母允许按上下文词表做小范围纠错（忽略大小写与间隔符）
         let digitsA = a.filter { $0.isASCII && $0.isNumber }
@@ -262,8 +270,8 @@ enum Polisher {
             }
             let d = levenshtein(Array(keyA), Array(keyB))
             // 纯中文原文被改写成含英文词（如「皮皮哈吧」→「pp-hub」）时，新词已在词表里就看全句编辑距离兜底；
-            // 原文本来就有英文时，只允许英文 key 改动不超过 3 个字母。
-            let limit = keyA.isEmpty ? keyB.count : 3
+            // 原文本来就有英文时，按文本长度给整个英文 key 一个上限（长句可同时纠多个词，短句仍收紧）。
+            let limit = keyA.isEmpty ? keyB.count : max(3, keyA.count * 3 / 4)
             if d > limit { return "英文改动过大（编辑距离 \(d)）" }
         }
         // 改动幅度设上限：防止模型顺手改写句子（删口头语/改错字远小于这个距离）
@@ -284,6 +292,19 @@ enum Polisher {
             out.append(contentsOf: ch.lowercased())
         }
         return out
+    }
+
+    /// 只数真正表示否定的字符；先剔除「识别/区别/特别」这类含否定字但不表否定的常用词。
+    private static let nonNegationWords = [
+        "识别", "区别", "特别", "分别", "告别", "类别", "级别", "别人", "个别",
+        "性别", "鉴别", "辨别", "非常", "未来"
+    ]
+
+    private static func negationCount(_ s: String) -> Int {
+        var t = s
+        for w in nonNegationWords { t = t.replacingOccurrences(of: w, with: "") }
+        let neg: Set<Character> = ["不", "没", "别", "未", "无", "非", "勿", "莫"]
+        return t.filter { neg.contains($0) }.count
     }
 
     private static func levenshtein(_ a: [Character], _ b: [Character]) -> Int {

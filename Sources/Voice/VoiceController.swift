@@ -219,13 +219,18 @@ final class VoiceController {
             let key = self.cfg.polish ? Credentials.tokenHubKey(cfg: self.cfg) : nil
             var insertText = cleaned
             var prePolished = false
+            let ctx = (self.cfg.polish && self.cfg.contextAssist) ? VoiceContext.capture() : nil
+            if let ctx {
+                // 只记长度与来源，不落敏感文本
+                Log.write("voice: 输入上下文 app=\(ctx.app.isEmpty ? "-" : ctx.app) / 前文 \(ctx.before.count) 字 / 后文 \(ctx.after.count) 字 / 历史词 \(ctx.historyTerms.count) 个")
+            }
 
             // ① 先等一小段模型润色：赶得上就直接上屏改好的文本（用户不会看到未改原文被发出去）
             if self.cfg.polish, let key, !key.isEmpty, self.cfg.polishBeforeInsert {
                 self.hud.set(state: "润色中…")
                 var quickCfg = self.cfg
                 quickCfg.polishTimeout = max(0.3, min(self.cfg.polishTimeout, self.cfg.polishWaitBeforeInsert))
-                let (text, ok) = await Polisher.polish(raw, cfg: quickCfg, key: key, source: "dictation")
+                let (text, ok) = await Polisher.polish(raw, cfg: quickCfg, key: key, source: "dictation", context: ctx)
                 if ok {
                     insertText = text
                     prePolished = true
@@ -255,7 +260,7 @@ final class VoiceController {
             // ② 前置润色没赶上：后台再试一次，回来后原地替换刚插入的文本
             if !prePolished, self.cfg.polish, let handle, let key, !key.isEmpty {
                 self.hud.set(state: "润色中…")
-                let (polished, ok) = await Polisher.polish(raw, cfg: self.cfg, key: key, source: "dictation")
+                let (polished, ok) = await Polisher.polish(raw, cfg: self.cfg, key: key, source: "dictation", context: ctx)
                 if !ok {
                     self.hud.set(state: "润色超时/失败，保留原文")
                 } else if polished == insertText {

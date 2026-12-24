@@ -333,6 +333,9 @@ enum SelfTest {
                 ("在 gethub 上建仓库", "在 GitHub 上建仓库", true),
                 ("让 A 人运行", "让 AI 运行", true),
                 ("使用 Agentl 写脚本", "使用 Agent 写脚本", true),
+                ("现在语音视频还是不准", "现在语音识别还是不准", true),        // 识别里的「别」不是否定
+                ("你给我提供的这个 getap 项目的这个 star 太少了", "你给我提供的这个 GitHub 项目的这个 star 太少了", true),
+                ("我们打算做一个 Airb 助", "我们打算做一个 AI 博主", true),
             ]
             var fails: [String] = []
             for (a, b, wantOK) in guardCases {
@@ -497,6 +500,22 @@ enum SelfTest {
             print("文件查询『\(kw)』命中 \(out.count) 个：")
             for h in out { print("  [\(h.isDirectory ? "目录" : "文件")] \(h.name)\t\(h.path)") }
             return out.isEmpty ? 1 : 0
+
+        case "context":
+            // 联想上下文提示块（纯逻辑，不读真实前台应用，避免自检受桌面状态影响）
+            let snap = VoiceContext.Snapshot(
+                app: "自检应用",
+                role: "AXTextArea",
+                before: "我们正在修",
+                after: "的听写链路",
+                historyTerms: ["pp-hub", "GitHub"]
+            )
+            let block = VoiceContext.promptBlock(snap)
+            print(block)
+            let ok = block.contains("自检应用") && block.contains("我们正在修")
+                && block.contains("的听写链路") && block.contains("GitHub")
+            print(ok ? "✅ 上下文提示组装通过" : "❌ 上下文提示组装失败")
+            return ok ? 0 : 1
 
         default:
             print("未知自检项 \(args[2])")

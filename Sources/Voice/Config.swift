@@ -17,6 +17,8 @@ struct Config: Codable {
     var polishBeforeInsert: Bool = true
     /// 等润色结果的最长时间（秒）：超时就先上屏原文，不让人干等
     var polishWaitBeforeInsert: Double = 2.5
+    /// 听写联想/预测：采集当前应用与光标前后文本（不读密码框）并参考历史常用写法；只随润色请求发给已配置接口，可关闭
+    var contextAssist: Bool = true
     /// 会议结束时是否自动生成要点纪要（独立的 <会议名>--纪要.md；依赖 polish 开关与同一模型配置）
     var meetingSummary: Bool = true
     /// 识别上下文词：交给端侧识别器做偏置，减少专名/术语的同音错字
@@ -67,6 +69,7 @@ struct Config: Codable {
         polishReasoningEffort = v(.polishReasoningEffort, polishReasoningEffort)
         polishBeforeInsert = v(.polishBeforeInsert, polishBeforeInsert)
         polishWaitBeforeInsert = v(.polishWaitBeforeInsert, polishWaitBeforeInsert)
+        contextAssist = v(.contextAssist, contextAssist)
         meetingSummary = v(.meetingSummary, meetingSummary)
         contextualStrings = v(.contextualStrings, contextualStrings)
         credentialsPath = v(.credentialsPath, credentialsPath)
